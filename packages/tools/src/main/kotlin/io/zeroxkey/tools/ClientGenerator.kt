@@ -251,6 +251,7 @@ fun generateClientFile(
         FunSpec.builder("pollActivityStatus")
             .addModifiers(KModifier.PRIVATE, KModifier.SUSPEND)
             .addParameter("activityId", String::class)
+            .addParameter("organizationId", String::class)
             .addParameter("intervalMs", Long::class)
             .addParameter("maxRetries", Int::class)
             .returns(activityCls)
@@ -261,7 +262,7 @@ fun generateClientFile(
                 while (attempts <= maxRetries) {
                     %M(intervalMs)
 
-                    val pollBody = %T(activityId = activityId)
+                    val pollBody = %T(activityId = activityId, organizationId = organizationId)
                     val pollResponse = getActivity(pollBody)
                     val activity = pollResponse.activity
 
@@ -273,7 +274,7 @@ fun generateClientFile(
                 }
 
                 // Return the last polled activity even if max retries exceeded
-                val finalPollBody = %T(activityId = activityId)
+                val finalPollBody = %T(activityId = activityId, organizationId = organizationId)
                 return getActivity(finalPollBody).activity
                 """.trimIndent(),
                 delayFunc, getActivityBodyCls, getActivityBodyCls
@@ -291,6 +292,7 @@ fun generateClientFile(
             .addParameter("url", String::class)
             .addParameter("body", com.squareup.kotlinpoet.TypeVariableName.invoke("TBodyType"))
             .addParameter("activityType", String::class)
+            .addParameter(ParameterSpec.builder("poll", Boolean::class).defaultValue("true").build())
             .returns(activityCls)
             .addCode(
                 """
@@ -341,8 +343,8 @@ fun generateClientFile(
                 }
 
                 // Check if polling is enabled and needed
-                if (initialActivity.status !in TERMINAL_ACTIVITY_STATUSES) {
-                    return pollActivityStatus(initialActivity.id, activityPoller.intervalMs, activityPoller.numRetries)
+                if (poll && initialActivity.status !in TERMINAL_ACTIVITY_STATUSES) {
+                    return pollActivityStatus(initialActivity.id, initialActivity.organizationId, activityPoller.intervalMs, activityPoller.numRetries)
                 }
 
                 return initialActivity
@@ -489,7 +491,10 @@ fun generateClientFile(
                                 }
                                 val versioned = VersionedActivityTypes.resolve(declaredActivityType, activityTypeFallback)
                                 addStatement("val activityType = %S", versioned)
-                                addStatement("val activityRes = activity<%T>(url, input, activityType)", bodyDto)
+                                // A vote is answered with the activity it was cast on. That one may wait for
+                                // other approvers, so it is returned as it is, like in sdk-js and sdk-swift.
+                                val poll = if (kind == OperationKind.ActivityDecision) ", poll = false" else ""
+                                addStatement("val activityRes = activity<%T>(url, input, activityType$poll)", bodyDto)
 
                                 if (kind == OperationKind.Activity && activityResultType != null) addStatement("return %T(activity = activityRes, result = activityRes.result?.$activityResultType ?: throw %T.ActivityNotCompleted(activityRes, %S))", respType, errorClass, path)
                                 else addStatement("return %T(activity = activityRes)", respType)

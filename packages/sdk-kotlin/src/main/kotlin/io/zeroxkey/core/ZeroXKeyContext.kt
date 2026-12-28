@@ -9,8 +9,9 @@ import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
-import io.zeroxkey.crypto.decryptExportBundle
 import io.zeroxkey.http.ZeroXKeyClient
+import io.zeroxkey.http.utils.ZeroXKeyHttpError
+import io.zeroxkey.http.utils.ActivityPollerConfig
 import io.zeroxkey.core.internal.utils.Helpers
 import io.zeroxkey.core.internal.utils.OAuthRelay
 import io.zeroxkey.core.internal.utils.resolveExpirationSeconds
@@ -27,7 +28,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +39,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
-import io.zeroxkey.crypto.generateP256KeyPair
 import io.zeroxkey.core.internal.utils.ClientSignature
 import io.zeroxkey.core.models.CreateSubOrgParams
 import io.zeroxkey.core.models.ExportWalletResult
@@ -66,6 +69,8 @@ import io.zeroxkey.core.models.Wallet
 import io.zeroxkey.core.models.errors.ZeroXKeyStorageError
 import io.zeroxkey.core.models.otpTypeToFilterTypeMap
 import io.zeroxkey.core.internal.OtpLogin
+import io.zeroxkey.core.internal.SecurePendingExportStore
+import io.zeroxkey.core.internal.WalletExport
 import io.zeroxkey.core.internal.PasskeyEnrollment
 import io.zeroxkey.core.internal.TransactionSigning
 import io.zeroxkey.crypto.encryptOtpCodeToBundle
@@ -88,7 +93,6 @@ import io.zeroxkey.types.ProxyTOtpLoginV2Body
 import io.zeroxkey.types.ProxyTSignupBody
 import io.zeroxkey.types.ProxyTVerifyOtpBody
 import io.zeroxkey.types.TCreateWalletBody
-import io.zeroxkey.types.TExportWalletBody
 import io.zeroxkey.types.TGetUserBody
 import io.zeroxkey.types.TGetWalletsBody
 import io.zeroxkey.types.TImportWalletBody
@@ -111,7 +115,6 @@ import io.zeroxkey.types.V1WalletAccountParams
 import io.zeroxkey.types.ProxyTSignupV2Body
 import io.zeroxkey.types.ProxyTVerifyOtpV2Body
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.supervisorScope
@@ -274,6 +277,7 @@ object ZeroXKeyContext {
         withContext(io) {
             SessionRegistryStore.purgeExpiredSessions(appContext)
             PendingKeysStore.purge(appContext)
+            runCatching { walletExport().purge() }
         }
 
         try {
@@ -404,8 +408,9 @@ object ZeroXKeyContext {
      *
      * This method loads the previously selected session (if any) and validates it. If successful,
      * it restores the session as the active session and updates the authentication state to
-     * [AuthState.authenticated]. If the session is invalid or doesn't exist, it resets to
-     * [AuthState.unauthenticated] and clears the selection.
+     * [AuthState.authenticated]. If the session is invalid or doesn't exist, or the server refuses
+     * it (HTTP 401), it resets to [AuthState.unauthenticated] and clears the selection. Without a
+     * network the session is restored; only the user and wallet data stay empty.
      *
      * Called automatically during SDK initialization to restore user sessions across app restarts.
      *
@@ -418,6 +423,9 @@ object ZeroXKeyContext {
         fun resetToUnauthenticated(clearSelection: Boolean) {
             if (clearSelection) SelectedSessionStore.delete(context)
             _selectedSessionKey.value = null
+            _session.value = null
+            _user.value = null
+            _wallets.value = null
             _authState.value = AuthState.unauthenticated
             _client = createZeroXKeyClient(config) // stamper = null
         }
@@ -500,7 +508,8 @@ object ZeroXKeyContext {
      * Schedules a one-shot timer that automatically handles session expiry.
      *
      * When the timer fires, it will either:
-     * - Automatically refresh the session if an auto-refresh duration was configured, or
+     * - Automatically refresh the session if an auto-refresh duration was configured (if that
+     *   fails, the session lasts until its own end and is then cleared), or
      * - Clear the session and invoke the onSessionExpired callback if no auto-refresh is configured
      *
      * The timer fires slightly before the actual expiry time (controlled by bufferSeconds) to
@@ -536,8 +545,18 @@ object ZeroXKeyContext {
 
             val delayMillis = ((timeLeft - bufferSeconds) * 1000.0).toLong().coerceAtLeast(0L)
 
-            val job = timerScope.launch {
+            suspend fun expire() {
+                config.onSessionExpired?.invoke(session)
+                clearSession(sessionKey)
+            }
+
+            // Lazy, so that the job is registered before it can run.
+            val job = timerScope.launch(start = CoroutineStart.LAZY) {
                 delay(delayMillis)
+
+                // Storing the refreshed session cancels the registered timer. That must not be the
+                // one doing the refresh.
+                expiryJobs.remove(sessionKey, coroutineContext.job)
 
                 // Re-check at handler time
                 val leftNow = expTimestampSeconds - (System.currentTimeMillis() / 1000.0)
@@ -549,20 +568,22 @@ object ZeroXKeyContext {
                 val dur = AutoRefreshStore.durationSeconds(appContext, sessionKey)
                 if (dur != null) {
                     try {
-                        val refreshDeferred = async { refreshSession(dur, sessionKey) }
-                        refreshDeferred.await()
+                        refreshSession(dur, sessionKey)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (t: Throwable) {
-                        config.onSessionExpired?.invoke(session)
-                        clearSession(sessionKey)
-                        throw ZeroXKeyKotlinError.FailedToRefreshSession(t)
+                        Log.w("0xkey SDK", "Automatic session refresh failed: ${t.cause?.javaClass?.simpleName}")
+                        delay(((expTimestampSeconds * 1000.0).toLong() - System.currentTimeMillis()).coerceAtLeast(0L))
+                        // The app may have signed in or refreshed by itself in the meantime.
+                        if (JwtSessionStore.load(appContext, sessionKey)?.token == session.token) expire()
                     }
                 } else {
-                    config.onSessionExpired?.let { it(session) }
-                    clearSession(sessionKey)
+                    expire()
                 }
             }
 
             expiryJobs[sessionKey] = job
+            job.start()
         } catch (t: Throwable) {
             throw ZeroXKeyKotlinError.FailedToScheduleExpiryTimer(sessionKey, t)
         }
@@ -586,12 +607,12 @@ object ZeroXKeyContext {
         dto: Session, sessionKey: String, refreshedSessionTTLSeconds: String? = null
     ) = withContext(Dispatchers.IO) {
         try {
-            JwtSessionStore.save(appContext, sessionKey, dto)
-            SessionRegistryStore.add(appContext, sessionKey)
-
-            // Ensure key material is present
+            // Ensure key material is present before anything is replaced
             val hasKeyPair = Stamper.hasOnDeviceKeyPair(publicKey = dto.publicKey)
             if (!hasKeyPair) throw ZeroXKeyStorageError.KeyNotFound()
+
+            JwtSessionStore.save(appContext, sessionKey, dto)
+            SessionRegistryStore.add(appContext, sessionKey)
             PendingKeysStore.remove(appContext, dto.publicKey)
 
             if (refreshedSessionTTLSeconds != null) {
@@ -649,8 +670,8 @@ object ZeroXKeyContext {
      * configuration. It's used internally during session refresh to swap out expired tokens.
      *
      * The method validates that a session exists under the given key before proceeding.
-     * It decodes the new JWT first, then purges the old session data (while keeping auto-refresh
-     * settings) and persists the updated session, so a malformed JWT cannot destroy a valid session.
+     * It verifies and stores the new session first and deletes the old key pair last, so neither a
+     * bad JWT nor an interruption can destroy a valid session.
      *
      * @param context Android context for accessing secure storage
      * @param jwt new JWT string to replace the current session token
@@ -664,22 +685,40 @@ object ZeroXKeyContext {
     ) = withContext(Dispatchers.IO) {
         try {
             // Ensure a session already exists under this key
-            val exists = JwtSessionStore.load(context, sessionKey) != null
-            if (!exists) throw ZeroXKeyStorageError.KeyNotFound()
+            val previous = JwtSessionStore.load(context, sessionKey) ?: throw ZeroXKeyStorageError.KeyNotFound()
 
             // Verify the replacement before deleting the existing valid session.
             val dto = SessionJwtVerifier(config.trustAnchors).verify(jwt)
             val nextDuration = AutoRefreshStore.durationSeconds(context, sessionKey)
 
-            purgeStoredSession(
-                context,
-                sessionKey,
-                keepAutoRefresh = true
-            )
-
             persistSession(dto, sessionKey, nextDuration)
+            deleteReplacedKeyPair(previous, dto)
         } catch (t: Throwable) {
             throw ZeroXKeyKotlinError.FailedToUpdateSession(t)
+        }
+    }
+
+    private fun deleteReplacedKeyPair(previous: Session, current: Session) {
+        if (previous.publicKey != current.publicKey) {
+            runCatching { Stamper.deleteOnDeviceKeyPair(appContext, previous.publicKey) }
+        }
+    }
+
+    /**
+     * Loads the user and the wallets. A failure is logged and leaves the session as it is, except
+     * when the server refuses the session (HTTP 401).
+     */
+    private suspend fun refreshManagedStates() = supervisorScope {
+        listOf(async { refreshUser() }, async { refreshWallets() }).forEach { refresh ->
+            try {
+                refresh.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val refused = generateSequence(t) { it.cause }.filterIsInstance<ZeroXKeyHttpError.RequestFailed>().firstOrNull()
+                if (refused?.httpStatus == 401) throw t
+                Log.w("0xkey SDK", "Could not load the user or the wallets: ${t.cause?.javaClass?.simpleName}")
+            }
         }
     }
 
@@ -750,6 +789,7 @@ object ZeroXKeyContext {
             val key = sessionKey ?: selectedSessionKey.value
             ?: throw IllegalArgumentException("No session key found to clear")
 
+            runCatching { JwtSessionStore.load(appContext, key)?.let(walletExport()::discardOf) }
             try {
                 purgeStoredSession(appContext, sessionKey = key, keepAutoRefresh = false)
             } catch (t: Throwable) {
@@ -760,7 +800,7 @@ object ZeroXKeyContext {
             if (selectedSessionKey.value == key) {
                 _authState.value = AuthState.unauthenticated
                 _selectedSessionKey.value = null
-                _client = createZeroXKeyClient(runtimeConfig)
+                _client = createZeroXKeyClient(config)
                 _user.value = null
                 _session.value = null
                 _wallets.value = null
@@ -881,6 +921,9 @@ object ZeroXKeyContext {
      * `public_key` must belong to a key pair on this device. If this is the first session created, it automatically becomes the selected
      * session. The session's expiry timer is scheduled automatically.
      *
+     * A session already stored under the same key is replaced and its key pair deleted, but only
+     * after the new one was verified and stored.
+     *
      * After creation, the onSessionCreated callback (if configured) will be invoked.
      *
      * @param jwt the session JWT string returned from a login or sign-up flow
@@ -889,7 +932,6 @@ object ZeroXKeyContext {
      * @return the newly created Session object
      * @throws ZeroXKeyKotlinError.FailedToCreateSession if session creation fails; a JWT that fails
      *   verification has a [ZeroXKeyKotlinError.SessionJwtRejected] cause naming the reason
-     * @throws ZeroXKeyKotlinError.KeyAlreadyExists if a session with this key already exists
      * @throws ZeroXKeyKotlinError.InvalidRefreshTTL if refreshedSessionTTLSeconds is less than 30
      */
     @Throws(ZeroXKeyKotlinError.FailedToCreateSession::class)
@@ -901,13 +943,8 @@ object ZeroXKeyContext {
                 if (ttl < 30) throw ZeroXKeyKotlinError.InvalidRefreshTTL("Minimum allowed TTL is 30 seconds.")
             }
 
-            // Ensure no existing session under same key
             val sessionKey = sessionKey ?: SessionStorage.DEFAULT_SESSION_KEY
-            val existingKey = JwtSessionStore.load(appContext, sessionKey)
-            if (existingKey != null) {
-                throw ZeroXKeyKotlinError.KeyAlreadyExists(sessionKey)
-            }
-
+            val previous = JwtSessionStore.load(appContext, sessionKey)
             val s = SessionJwtVerifier(config.trustAnchors).verify(jwt)
 
             persistSession(
@@ -916,8 +953,13 @@ object ZeroXKeyContext {
                 refreshedSessionTTLSeconds = refreshedSessionTTLSeconds
             )
 
-            // If no selection yet, make this the selected session
-            if (selectedSessionKey.value == null) {
+            if (previous != null) {
+                if (refreshedSessionTTLSeconds == null) AutoRefreshStore.remove(appContext, sessionKey)
+                deleteReplacedKeyPair(previous, s)
+            }
+
+            // If no selection yet, make this the selected session; if it is selected, use the new one
+            if (selectedSessionKey.value == null || selectedSessionKey.value == sessionKey) {
                 setSelectedSession(sessionKey)
             }
             config.onSessionCreated?.let { it(s) }
@@ -932,7 +974,8 @@ object ZeroXKeyContext {
      *
      * This method loads the session from storage, creates an authenticated client with the
      * session's key pair, and updates all in-memory state (authState, client, session, user, wallets).
-     * If auto-refresh is enabled in the config, user and wallet data are fetched automatically.
+     * If auto-refresh is enabled in the config, user and wallet data are fetched automatically; the
+     * session is selected even if they cannot be loaded.
      *
      * After selection, the onSessionSelected callback (if configured) will be invoked.
      *
@@ -957,16 +1000,16 @@ object ZeroXKeyContext {
                 SelectedSessionStore.save(appContext, sessionKey)
                 _selectedSessionKey.value = sessionKey
                 _client = cli
+                if (_session.value?.let { it.userId == dto.userId && it.organizationId == dto.organizationId } != true) {
+                    _user.value = null
+                    _wallets.value = null
+                }
                 _session.value = dto
                 _authState.value = AuthState.authenticated
             }
 
             if (config.autoRefreshManagedStates) {
-                coroutineScope {
-                    val userRefreshDeferred = async { refreshUser() }
-                    val walletsRefreshDeferred = async { refreshWallets() }
-                    awaitAll(userRefreshDeferred, walletsRefreshDeferred)
-                }
+                refreshManagedStates()
             }
 
             config.onSessionSelected?.let { it(dto) }
@@ -1053,6 +1096,7 @@ object ZeroXKeyContext {
 
                 withContext(Dispatchers.Main) {
                     _client = newClient
+                    _session.value = updatedSession
                 }
             }
             config.onSessionRefreshed?.let { it(updatedSession) }
@@ -2483,49 +2527,76 @@ object ZeroXKeyContext {
     }
 
     /**
-     * Exports a wallet and returns its mnemonic phrase.
+     * Exports a wallet and decrypts the mnemonic phrase on this device.
      *
-     * This method allows users to export their wallet's mnemonic phrase for backup or
-     * migration purposes. The export is encrypted in transit using a temporary key pair.
-     * The decrypted mnemonic is returned directly - handle it securely!
+     * The export may have to wait: an MFA policy can ask for a passkey, or others may have to
+     * approve it. This then throws [ZeroXKeyKotlinError.FailedToExportWallet] with a
+     * [ZeroXKeyHttpError.ActivityNotCompleted] cause, and the one-time decryption key is kept,
+     * encrypted, on this device. Approve the activity and continue with [resumeExportWallet]:
      *
-     * **Security Warning**: The mnemonic phrase provides complete control over the wallet.
-     * Never log it, store it insecurely, or transmit it over unencrypted channels.
+     * ```kotlin
+     * try {
+     *     ZeroXKeyContext.exportWallet(walletId)
+     * } catch (e: ZeroXKeyKotlinError.FailedToExportWallet) {
+     *     val waiting = e.cause as? ZeroXKeyHttpError.ActivityNotCompleted.AuthenticatorsNeeded ?: throw e
+     *     ZeroXKeyClient(stamper = Stamper.fromPasskey(activity, rpId), organizationId = waiting.activity.organizationId)
+     *         .approveActivity(TApproveActivityBody(fingerprint = waiting.activity.fingerprint))
+     *     ZeroXKeyContext.resumeExportWallet(waiting.activity.id)
+     * }
+     * ```
+     *
+     * **Security Warning**: The mnemonic grants full access to the wallet. Handle it with
+     * extreme care and never log or transmit it insecurely.
      *
      * @param walletId the ID of the wallet to export
      * @return ExportWalletResult containing the decrypted mnemonic phrase
-     * @throws ZeroXKeyKotlinError.FailedToExportWallet if export fails
-     * @throws ZeroXKeyKotlinError.InvalidSession if no valid session exists
+     * @throws ZeroXKeyKotlinError.FailedToExportWallet if export fails or has to wait
+     * @throws ZeroXKeyKotlinError.InvalidSession if no active session exists
      */
     @Throws(ZeroXKeyKotlinError.FailedToExportWallet::class)
     suspend fun exportWallet(
         walletId: String,
     ): ExportWalletResult {
-        val (targetPublicKey, _, embeddedPriv) = generateP256KeyPair()
-        val organizationId =
-            session.value?.organizationId ?: throw ZeroXKeyKotlinError.InvalidSession()
-
+        val session = session.value ?: throw ZeroXKeyKotlinError.InvalidSession()
         try {
-            val res = client.exportWallet(
-                TExportWalletBody(
-                    organizationId = organizationId,
-                    targetPublicKey = targetPublicKey,
-                    walletId = walletId
-                )
-            )
-
-            val bundle = res.result.exportBundle
-
-            val mnemonicPhrase = decryptExportBundle(
-                exportBundle = bundle,
-                organizationId = organizationId,
-                embeddedPrivateKey = embeddedPriv,
-                dangerouslyOverrideSignerPublicKey = config.trustAnchors.signerOverride,
-                returnMnemonic = true
-            )
-            return ExportWalletResult(mnemonicPhrase = mnemonicPhrase)
+            return ExportWalletResult(mnemonicPhrase = walletExport().start(client, session, walletId))
         } catch (t: Throwable) {
             throw ZeroXKeyKotlinError.FailedToExportWallet(t)
         }
     }
+
+    /**
+     * Finishes an [exportWallet] that had to wait, after the activity was approved.
+     *
+     * Works after an app restart, for the user who started the export and for at most 24 hours. The
+     * decryption key is deleted once the mnemonic was read or the activity was refused. While the
+     * activity still waits, this throws as [exportWallet] does and can be called again.
+     *
+     * @param activityId `activity.id` of the error [exportWallet] threw
+     * @throws ZeroXKeyKotlinError.FailedToExportWallet if the export cannot be finished
+     * @throws ZeroXKeyKotlinError.InvalidSession if no active session exists
+     */
+    @Throws(ZeroXKeyKotlinError.FailedToExportWallet::class)
+    suspend fun resumeExportWallet(
+        activityId: String,
+    ): ExportWalletResult {
+        val session = session.value ?: throw ZeroXKeyKotlinError.InvalidSession()
+        try {
+            return ExportWalletResult(mnemonicPhrase = walletExport().resume(client, session, activityId))
+        } catch (t: Throwable) {
+            throw ZeroXKeyKotlinError.FailedToExportWallet(t)
+        }
+    }
+
+    /**
+     * Gives up an [exportWallet] that had to wait and deletes its decryption key. Signing out does
+     * the same for all waiting exports of the user. The activity itself is not rejected.
+     */
+    fun discardExportWallet(activityId: String) = walletExport().discard(activityId)
+
+    private fun walletExport() = WalletExport(
+        store = SecurePendingExportStore(appContext),
+        signerOverride = config.trustAnchors.signerOverride,
+        poller = config.activityPoller ?: ActivityPollerConfig(),
+    )
 }

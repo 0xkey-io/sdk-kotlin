@@ -26,6 +26,7 @@ public final class io/zeroxkey/core/ZeroXKeyContext {
 	public static synthetic fun createZeroXKeyClient$default (Lio/zeroxkey/core/ZeroXKeyContext;Lio/zeroxkey/core/models/ZeroXKeyConfig;Lio/zeroxkey/stamper/Stamper;Ljava/lang/String;ILjava/lang/Object;)Lio/zeroxkey/http/ZeroXKeyClient;
 	public final fun deleteKeyPair (Ljava/lang/String;)V
 	public final fun deleteUnusedKeyPairs ()V
+	public final fun discardExportWallet (Ljava/lang/String;)V
 	public final fun exportWallet (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun getAppContext ()Landroid/content/Context;
 	public final fun getAuthState ()Lkotlinx/coroutines/flow/StateFlow;
@@ -66,6 +67,7 @@ public final class io/zeroxkey/core/ZeroXKeyContext {
 	public final fun registerForegroundObserver (Lkotlin/jvm/functions/Function0;)V
 	public final fun rescheduleAllSessionExpiries (Landroid/content/Context;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun restoreSelectedSession (Landroid/content/Context;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun resumeExportWallet (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun scheduleExpiryTimer (Ljava/lang/String;DDLio/zeroxkey/core/models/Session;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun scheduleExpiryTimer$default (Lio/zeroxkey/core/ZeroXKeyContext;Ljava/lang/String;DDLio/zeroxkey/core/models/Session;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun sessionKeySecurityLevel (Ljava/lang/String;)Lio/zeroxkey/stamper/KeySecurityLevel;

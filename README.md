@@ -6,7 +6,7 @@ Kotlin / Android SDK for building embedded wallets on 0xkey: passkey and email O
 wallets, per-transaction passkey signing, and wallet import that keeps existing addresses.
 
 - Android minSdk 28, compileSdk 36; Kotlin coroutines and `StateFlow`
-- All modules share one version. Current version: **0.2.0** ([CHANGELOG](CHANGELOG.md))
+- All modules share one version. Current version: **0.3.0** ([CHANGELOG](CHANGELOG.md))
 - Attribution: this SDK is derived from an Apache-2.0 Kotlin SDK, see [NOTICE](NOTICE)
 
 | Module | Purpose |
@@ -45,16 +45,16 @@ JitPack the same modules are `com.github.0xkey-io.sdk-kotlin:<module>`.
 
    ```kotlin
    dependencies {
-       implementation("com.github.0xkey-io.sdk-kotlin:sdk-kotlin:v0.2.0")
+       implementation("com.github.0xkey-io.sdk-kotlin:sdk-kotlin:v0.3.0")
    }
    ```
 
    The other modules follow the same pattern, for example
-   `com.github.0xkey-io.sdk-kotlin:crypto:v0.2.0`.
+   `com.github.0xkey-io.sdk-kotlin:crypto:v0.3.0`.
 
 ### GitHub Packages (alternative)
 
-The same modules are published to GitHub Packages as `io.0xkey:<module>:0.2.0` at
+The same modules are published to GitHub Packages as `io.0xkey:<module>:0.3.0` at
 `https://maven.pkg.github.com/0xkey-io/sdk-kotlin`. The packages are public, but GitHub Packages does
 not allow anonymous Maven downloads, so Gradle needs a GitHub token from any GitHub account. Use one
 source per build: mixing `io.0xkey` and `com.github.0xkey-io.sdk-kotlin` artifacts puts the same
@@ -96,7 +96,7 @@ classes on the classpath twice.
 
    ```kotlin
    dependencies {
-       implementation("io.0xkey:sdk-kotlin:0.2.0")
+       implementation("io.0xkey:sdk-kotlin:0.3.0")
    }
    ```
 
@@ -324,11 +324,37 @@ val key = client.importPrivateKey(
 `exportWallet(walletId)` does the reverse; the export bundle is verified against the 0xkey signer key
 before it is decrypted on the device.
 
+An MFA policy can hold the export until the user confirms it with a second factor. `exportWallet` then
+throws, and you continue with `resumeExportWallet` after the approval:
+
+```kotlin
+import io.zeroxkey.core.models.errors.ZeroXKeyKotlinError
+import io.zeroxkey.http.ZeroXKeyClient
+import io.zeroxkey.http.utils.ZeroXKeyHttpError.ActivityNotCompleted.AuthenticatorsNeeded
+import io.zeroxkey.stamper.Stamper
+import io.zeroxkey.types.TApproveActivityBody
+
+val mnemonic = try {
+    ZeroXKeyContext.exportWallet(walletId).mnemonicPhrase
+} catch (e: ZeroXKeyKotlinError.FailedToExportWallet) {
+    val held = (e.cause as? AuthenticatorsNeeded)?.activity ?: throw e
+    ZeroXKeyClient(stamper = Stamper.fromPasskey(activity), organizationId = held.organizationId)
+        .approveActivity(TApproveActivityBody(organizationId = held.organizationId, fingerprint = held.fingerprint))
+    ZeroXKeyContext.resumeExportWallet(held.id).mnemonicPhrase
+}
+```
+
+`resumeExportWallet` also works after an app restart, for up to 24 hours and while the user stays signed
+in. `discardExportWallet(held.id)` gives the export up.
+
 ## Sessions
 
 - State: `ZeroXKeyContext.authState`, `session`, `user`, `wallets` and `selectedSessionKey` are
   `StateFlow`s. `ZeroXKeyContext.client` is stamped with the selected session.
 - Storage: session keys are non-exportable AndroidKeyStore keys (StrongBox or TEE, see "Security defaults"); sessions survive app restarts.
+- Offline: a stored session is restored without a network; `user` and `wallets` stay empty until they can
+  be loaded. A session the server refuses (HTTP 401) is not restored.
+- Signing in again under the same `sessionKey` replaces the stored session.
 - Lifetime: the `expirationSeconds` argument of a sign-in call, else the session duration set in the
   Dashboard, else `AuthConfig.sessionExpirationSeconds`, else 900 seconds.
 - Refresh: `refreshSession()`; the callbacks `onSessionCreated`, `onSessionSelected`,

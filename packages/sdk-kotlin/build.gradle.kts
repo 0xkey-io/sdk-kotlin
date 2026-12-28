@@ -19,10 +19,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
+
+    // Lets JVM tests run code that logs through android.util.Log.
+    testOptions.unitTests.isReturnDefaultValues = true
 }
 
 group = "io.0xkey"
-version = "0.2.0"
+version = "0.3.0"
 
 mavenPublishing {
     coordinates("io.0xkey", "sdk-kotlin", version.toString())
