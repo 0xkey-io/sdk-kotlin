@@ -195,10 +195,10 @@ fun decryptExportBundle(
     val keyBytes = try {
         decodeHex(embeddedPrivateKey)
     }
-    catch (_: Exception) { throw ZeroXKeyCryptoError.InvalidHexString(embeddedPrivateKey) }
+    catch (_: Exception) { throw ZeroXKeyCryptoError.InvalidHexString("<embedded private key>") }
 
     // Basic sanity check: P-256 private key should be 32 bytes.
-    if (keyBytes.size != 32) throw ZeroXKeyCryptoError.InvalidHexString(embeddedPrivateKey)
+    if (keyBytes.size != 32) throw ZeroXKeyCryptoError.InvalidHexString("<embedded private key>")
 
     val d = BigInteger(1, keyBytes)
 

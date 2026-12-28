@@ -326,6 +326,7 @@ import io.zeroxkey.types.V1Activity
 import io.zeroxkey.types.V1ActivityResponse
 import io.zeroxkey.types.V1ActivityStatus
 import java.io.IOException
+import kotlin.Boolean
 import kotlin.Int
 import kotlin.Long
 import kotlin.String
@@ -391,6 +392,7 @@ public class ZeroXKeyClient(
 
   private suspend fun pollActivityStatus(
     activityId: String,
+    organizationId: String,
     intervalMs: Long,
     maxRetries: Int,
   ): V1Activity {
@@ -399,7 +401,7 @@ public class ZeroXKeyClient(
     while (attempts <= maxRetries) {
         delay(intervalMs)
 
-        val pollBody = TGetActivityBody(activityId = activityId)
+        val pollBody = TGetActivityBody(activityId = activityId, organizationId = organizationId)
         val pollResponse = getActivity(pollBody)
         val activity = pollResponse.activity
 
@@ -411,7 +413,7 @@ public class ZeroXKeyClient(
     }
 
     // Return the last polled activity even if max retries exceeded
-    val finalPollBody = TGetActivityBody(activityId = activityId)
+    val finalPollBody = TGetActivityBody(activityId = activityId, organizationId = organizationId)
     return getActivity(finalPollBody).activity
   }
 
@@ -419,6 +421,7 @@ public class ZeroXKeyClient(
     url: String,
     body: TBodyType,
     activityType: String,
+    poll: Boolean = true,
   ): V1Activity {
     if (stamper == null) throw ZeroXKeyHttpError.StamperNotInitialized()
 
@@ -467,8 +470,8 @@ public class ZeroXKeyClient(
     }
 
     // Check if polling is enabled and needed
-    if (initialActivity.status !in TERMINAL_ACTIVITY_STATUSES) {
-        return pollActivityStatus(initialActivity.id, activityPoller.intervalMs, activityPoller.numRetries)
+    if (poll && initialActivity.status !in TERMINAL_ACTIVITY_STATUSES) {
+        return pollActivityStatus(initialActivity.id, initialActivity.organizationId, activityPoller.intervalMs, activityPoller.numRetries)
     }
 
     return initialActivity
@@ -1824,7 +1827,7 @@ public class ZeroXKeyClient(
   public suspend fun approveActivity(input: TApproveActivityBody): TApproveActivityResponse {
     val url = "$apiBaseUrl/public/v1/submit/approve_activity"
     val activityType = "ACTIVITY_TYPE_APPROVE_ACTIVITY"
-    val activityRes = activity<TApproveActivityBody>(url, input, activityType)
+    val activityRes = activity<TApproveActivityBody>(url, input, activityType, poll = false)
     return TApproveActivityResponse(activity = activityRes)
   }
 
@@ -3312,7 +3315,7 @@ public class ZeroXKeyClient(
   public suspend fun rejectActivity(input: TRejectActivityBody): TRejectActivityResponse {
     val url = "$apiBaseUrl/public/v1/submit/reject_activity"
     val activityType = "ACTIVITY_TYPE_REJECT_ACTIVITY"
-    val activityRes = activity<TRejectActivityBody>(url, input, activityType)
+    val activityRes = activity<TRejectActivityBody>(url, input, activityType, poll = false)
     return TRejectActivityResponse(activity = activityRes)
   }
 

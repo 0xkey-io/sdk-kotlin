@@ -2,6 +2,50 @@
 
 All modules share one version. Per-module `CHANGELOG.md` files under `packages/` point here; release history from before the fork point is not carried over.
 
+## 0.3.0 (2026-12-29)
+
+Fixes email and SMS sign-up and several ways a valid session was lost. **Update from 0.1.x and 0.2.0.** No public signature was removed or changed; one behavior changed, see below.
+
+### Changed: signing in again replaces the session
+
+`createSession`, and with it every login and sign-up, replaces a session stored under the same `sessionKey`. It used to throw `ZeroXKeyKotlinError.KeyAlreadyExists`, after the server had already accepted the code. The old session and its key are removed only once the new session was verified and stored.
+
+- If you caught `KeyAlreadyExists`, or called `clearSession` before a login to avoid it, you can remove that code.
+- To keep several sessions side by side, pass a different `sessionKey` for each, as before.
+
+### Changed: approving and rejecting
+
+- `approveActivity` and `rejectActivity` return the server's answer without polling. The server now answers a vote with the activity it was cast on, so `activity.id`, `type` and `status` are those of that activity. While it waited for more approvers, the client kept polling it and could fail although the vote was counted.
+- Polling asks for an activity in the organization it belongs to. It used the client's organization, so an activity submitted for another organization was not found.
+
+### Fixed: sign-up
+
+- `signUpWithOtp`, and `loginOrSignUpWithOtp` for new users, was refused by the server after the user had entered the right code. This includes sign-up with passkeys and a verified email in one step.
+
+### Fixed: sessions
+
+- Starting the app without a network no longer signs the user out. A stored session is restored from the device; `user` and `wallets` stay empty until they can be loaded. Only an HTTP 401 for the session ends it.
+- A login no longer fails when loading the user or the wallets afterwards does.
+- The automatic refresh (`createSession(refreshedSessionTTLSeconds = …)`) renews the session. It used to sign the user out. If a refresh fails, the session lasts until its own end.
+- `ZeroXKeyContext.session` is updated by every refresh.
+- `clearSession` no longer throws while the SDK is still starting.
+
+### Added: exports that wait for a second factor
+
+- `resumeExportWallet(activityId)` finishes an `exportWallet` that an MFA policy or other approvers held, after the approval and also after an app restart. Until now the export had to be started, and approved, again.
+- `discardExportWallet(activityId)` gives such an export up.
+- While an export waits, its one-time decryption key is stored on the device, encrypted with an AndroidKeyStore key. It is deleted when the mnemonic was read, the activity was refused, the export is discarded, the user signs out or the session expires, and after 24 hours.
+
+### Security
+
+- OAuth redirect URLs, which contain tokens, are no longer written to the log.
+- An invalid export key is no longer part of the error message.
+
+### Other
+
+- `X-Client-Version` is `0xkey-kotlin/0.3.0`.
+- Distribution is unchanged: JitPack `com.github.0xkey-io.sdk-kotlin:<module>:v0.3.0` and GitHub Packages `io.0xkey:<module>:0.3.0`.
+
 ## 0.2.0 (2026-11-27)
 
 Contains breaking changes to generated types (0.x: minor release) and a change in how error bodies are parsed. All modules move to 0.2.0.

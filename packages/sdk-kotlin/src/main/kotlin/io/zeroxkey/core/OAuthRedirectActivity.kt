@@ -28,7 +28,6 @@ open class OAuthRedirectActivity : AppCompatActivity() {
             Log.w("OAuthRedirect", "No data on redirect intent")
             return
         }
-        Log.d("OAuthRedirect", "Received redirect: $uri")
         OAuthEvents.deepLinks.tryEmit(uri)
     }
 
