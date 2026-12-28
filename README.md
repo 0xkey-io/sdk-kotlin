@@ -19,12 +19,12 @@ wallets, per-transaction passkey signing, and wallet import that keeps existing 
 | `io.0xkey:crypto` | P-256, HPKE, export / import / OTP bundles |
 | `io.0xkey:encoding` | hex, base64url, base58 |
 
-Most apps only need `io.0xkey:sdk-kotlin`. The table lists the GitHub Packages coordinates; on
-JitPack the same modules are `com.github.0xkey-io.sdk-kotlin:<module>`.
+Most apps only need `sdk-kotlin`. The table lists the GitHub Packages coordinates; on JitPack, the
+recommended source, the same modules are `com.github.0xkey-io.sdk-kotlin:<module>`.
 
 ## Installation
 
-### JitPack (no credentials)
+### JitPack (recommended, no credentials)
 
 1. **The repository** in `settings.gradle.kts`:
 
@@ -52,9 +52,13 @@ JitPack the same modules are `com.github.0xkey-io.sdk-kotlin:<module>`.
    The other modules follow the same pattern, for example
    `com.github.0xkey-io.sdk-kotlin:crypto:v0.3.0`.
 
-### GitHub Packages (alternative)
+### GitHub Packages (currently unavailable)
 
-The same modules are published to GitHub Packages as `io.0xkey:<module>:0.3.0` at
+> **GitHub Packages is temporarily unavailable, and 0.3.0 has not been uploaded there yet.** Please use
+> JitPack. To switch, replace every `io.0xkey:<module>` dependency with
+> `com.github.0xkey-io.sdk-kotlin:<module>:v0.3.0`; package names and imports stay the same.
+
+When it is available, GitHub Packages has the same modules as `io.0xkey:<module>:<version>` at
 `https://maven.pkg.github.com/0xkey-io/sdk-kotlin`. The packages are public, but GitHub Packages does
 not allow anonymous Maven downloads, so Gradle needs a GitHub token from any GitHub account. Use one
 source per build: mixing `io.0xkey` and `com.github.0xkey-io.sdk-kotlin` artifacts puts the same
@@ -96,7 +100,7 @@ classes on the classpath twice.
 
    ```kotlin
    dependencies {
-       implementation("io.0xkey:sdk-kotlin:0.3.0")
+       implementation("io.0xkey:sdk-kotlin:<version>")
    }
    ```
 
